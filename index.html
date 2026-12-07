@@ -1848,6 +1848,7 @@
 
         let lastLiveSyncHash = '';
         let initialLoadDone = false;
+        let autoSyncTick = 0;
 
         function populateDateSelector(targetDate) {
             const selectEl = document.getElementById('dateSelector');
@@ -1873,7 +1874,11 @@
             if (syncText) syncText.textContent = 'A sincronizar...';
             if (syncBtn) syncBtn.disabled = true;
 
-            const result = await fetchGitHubSubmissions(isManual);
+            // Usa GitHub API (0s de cache) ao abrir, no botão manual e a cada 2 minutos (máx 30 req/h < limite 60/h)
+            const useInstantApi = isManual || !initialLoadDone || (autoSyncTick % 2 === 0);
+            autoSyncTick++;
+
+            const result = await fetchGitHubSubmissions(useInstantApi);
             const rawEntries = result.data || [];
 
             if (syncBtn) syncBtn.disabled = false;
@@ -1892,9 +1897,14 @@
             const selectEl = document.getElementById('dateSelector');
             const prevSelected = selectEl ? selectEl.value : null;
 
-            // Hash leve para evitar re-render desnecessário (zero flicker no Bodychart)
-            const latestEntry = rawEntries[0] || {};
-            const syncHash = `${rawEntries.length}|${latestEntry.id || ''}|${latestEntry.date || ''}|${latestEntry.submittedAt || latestEntry.createdAt || ''}`;
+            // Hash completo das submissões mais recentes (deteta novas atletas e edições sem flicker)
+            const latestDateStr = rawEntries.reduce((maxD, e) => (e && e.date && e.date > maxD ? e.date : maxD), '');
+            const latestDaySig = rawEntries
+                .filter(e => e && e.date === latestDateStr)
+                .map(e => `${e.athleteId || e.athleteName}:${e.wellnessTotal}:${e.submittedAt || e.updatedAt || e.createdAt || ''}`)
+                .sort()
+                .join('|');
+            const syncHash = `${rawEntries.length}#${latestDateStr}#${latestDaySig}`;
 
             const now = new Date();
             const timeStr = now.toTimeString().split(' ')[0];
@@ -1942,7 +1952,7 @@
                 populateDateSelector(availableDates[0]);
                 renderReport(availableDates[0]);
             }
-            forceLiveSync(false);
+            forceLiveSync(true);
             setInterval(() => forceLiveSync(false), 60000);
         });
     </script>
