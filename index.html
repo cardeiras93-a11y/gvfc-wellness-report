@@ -651,7 +651,7 @@
                     <span style="width: 6px; height: 6px; border-radius: 50%; background: #10b981; display: inline-block;"></span>
                     <span id="syncText">A carregar...</span>
                 </div>
-                <button id="btnSyncNow" class="btn-print" onclick="forceLiveSync(true)" style="background: #0369a1; border-color: #0284c7; cursor: pointer;" title="Atualizar imediatamente a partir do GitHub (sem consumo Netlify)">
+                <button id="btnSyncNow" class="btn-print" onclick="forceLiveSync(true)" style="background: #0369a1; border-color: #0284c7; cursor: pointer;" title="Atualizar imediatamente da Cloudflare D1 + GitHub">
                     🔄 Sincronizar
                 </button>
                 <div class="date-selector-wrapper">
@@ -1665,10 +1665,33 @@
             'ath-26': 'PAYTON', 'ath-27': 'CHELSEA', 'ath-28': 'IZZY'
         };
 
+        const CF_WELLNESS_URL = 'https://gil-vicente-fem-performance.fem-performance-app.workers.dev/api/wellness';
+        const CF_AUTH_TOKEN = 'GVFC_PERF_SECURE_2026_TOKEN';
         const GH_RAW_URL = 'https://raw.githubusercontent.com/cardeiras93-a11y/gil-vicente-fem-performance/main/data_store/wellness.json';
         const GH_API_URL = 'https://api.github.com/repos/cardeiras93-a11y/gil-vicente-fem-performance/contents/data_store/wellness.json';
 
-        async function fetchGitHubSubmissions(preferInstantApi = false) {
+        let cachedGitHubEntries = [];
+        let cachedCloudflareEntries = [];
+
+        async function fetchCloudflareWellness(dateIso = null) {
+            try {
+                const url = dateIso
+                    ? `${CF_WELLNESS_URL}?date=${encodeURIComponent(dateIso)}&t=${Date.now()}`
+                    : `${CF_WELLNESS_URL}?t=${Date.now()}`;
+                const res = await fetch(url, {
+                    headers: { 'x-app-auth-token': CF_AUTH_TOKEN },
+                    cache: 'no-store'
+                });
+                if (res.ok) {
+                    const json = await res.json();
+                    const arr = Array.isArray(json) ? json : (Array.isArray(json?.data) ? json.data : null);
+                    if (arr !== null) return { ok: true, data: arr };
+                }
+            } catch (e) {}
+            return { ok: false, data: [] };
+        }
+
+        async function fetchGitHubArchive(preferInstantApi = false) {
             if (preferInstantApi) {
                 try {
                     const apiRes = await fetch(GH_API_URL + '?t=' + Date.now(), {
@@ -1677,7 +1700,7 @@
                     });
                     if (apiRes.ok) {
                         const json = await apiRes.json();
-                        if (Array.isArray(json) && json.length > 0) return { data: json, source: 'GitHub API' };
+                        if (Array.isArray(json) && json.length > 0) return { ok: true, data: json, source: 'GitHub API' };
                     }
                 } catch (e) {}
             }
@@ -1686,7 +1709,7 @@
                 const rawRes = await fetch(GH_RAW_URL + '?t=' + Date.now(), { cache: 'no-store' });
                 if (rawRes.ok) {
                     const rawJson = await rawRes.json();
-                    if (Array.isArray(rawJson) && rawJson.length > 0) return { data: rawJson, source: 'GitHub' };
+                    if (Array.isArray(rawJson) && rawJson.length > 0) return { ok: true, data: rawJson, source: 'GitHub' };
                 }
             } catch (e) {}
 
@@ -1698,12 +1721,63 @@
                     });
                     if (apiRes.ok) {
                         const json = await apiRes.json();
-                        if (Array.isArray(json) && json.length > 0) return { data: json, source: 'GitHub API' };
+                        if (Array.isArray(json) && json.length > 0) return { ok: true, data: json, source: 'GitHub API' };
                     }
                 } catch (e) {}
             }
 
-            return { data: [], source: 'offline' };
+            return { ok: false, data: [], source: 'offline' };
+        }
+
+        function getTodayIsoLocal() {
+            const d = new Date();
+            const y = d.getFullYear();
+            const m = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${y}-${m}-${day}`;
+        }
+
+        async function fetchCombinedWellness(isManual = false) {
+            const todayIso = getTodayIsoLocal();
+
+            // 1. Primeira carga ou clique manual: carrega Cloudflare D1 completo + arquivo GitHub em paralelo
+            if (!initialLoadDone || isManual || cachedCloudflareEntries.length === 0) {
+                const [cfRes, ghRes] = await Promise.all([
+                    fetchCloudflareWellness(null),
+                    cachedGitHubEntries.length === 0 || isManual
+                        ? fetchGitHubArchive(isManual || !initialLoadDone)
+                        : Promise.resolve({ ok: true, data: cachedGitHubEntries, source: 'cache' })
+                ]);
+                if (cfRes.ok) cachedCloudflareEntries = cfRes.data;
+                if (ghRes.ok && ghRes.data.length > 0) cachedGitHubEntries = ghRes.data;
+                const combined = [...cachedGitHubEntries, ...cachedCloudflareEntries];
+                return {
+                    data: combined,
+                    source: cfRes.ok ? 'Cloudflare D1' : (ghRes.ok ? ghRes.source : 'offline')
+                };
+            }
+
+            // 2. Sincronização automática a cada 60s: consulta leve apenas do dia de hoje na Cloudflare D1 (~4KB)
+            const cfToday = await fetchCloudflareWellness(todayIso);
+            if (cfToday.ok) {
+                const withoutToday = cachedCloudflareEntries.filter(e => !e || e.date !== todayIso);
+                cachedCloudflareEntries = [...cfToday.data, ...withoutToday];
+                return {
+                    data: [...cachedGitHubEntries, ...cachedCloudflareEntries],
+                    source: 'Cloudflare D1'
+                };
+            }
+
+            // 3. Fallback silencioso para GitHub caso Cloudflare esteja momentaneamente indisponível
+            const useInstantApi = (autoSyncTick % 2 === 0);
+            const ghFallback = await fetchGitHubArchive(useInstantApi);
+            if (ghFallback.ok && ghFallback.data.length > 0) {
+                cachedGitHubEntries = ghFallback.data;
+            }
+            return {
+                data: [...cachedGitHubEntries, ...cachedCloudflareEntries],
+                source: ghFallback.ok ? ghFallback.source : 'offline'
+            };
         }
 
         function normalizeAthleteName(e) {
@@ -1874,11 +1948,9 @@
             if (syncText) syncText.textContent = 'A sincronizar...';
             if (syncBtn) syncBtn.disabled = true;
 
-            // Usa GitHub API (0s de cache) ao abrir, no botão manual e a cada 2 minutos (máx 30 req/h < limite 60/h)
-            const useInstantApi = isManual || !initialLoadDone || (autoSyncTick % 2 === 0);
             autoSyncTick++;
 
-            const result = await fetchGitHubSubmissions(useInstantApi);
+            const result = await fetchCombinedWellness(isManual);
             const rawEntries = result.data || [];
 
             if (syncBtn) syncBtn.disabled = false;
